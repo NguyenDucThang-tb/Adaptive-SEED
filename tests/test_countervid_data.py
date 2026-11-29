@@ -54,3 +54,23 @@ def test_visual_freeform_uses_chosen_video_and_shared_answer(tmp_path):
     assert result[0]['video_path'] == str(video)
     with pytest.raises(ValueError, match='video roles'):
         select_freeform([{**row, 'video_roles': ['rejected', 'chosen']}], tmp_path, 'train', 'visual')
+
+
+def test_visual_preference_requires_two_distinct_local_videos(tmp_path):
+    folder = tmp_path / 'train' / 'videos'
+    folder.mkdir(parents=True)
+    (folder / 'chosen.mp4').touch()
+    row = {**example(), 'preference_signal': 'visual', 'answer': 'Correct action.',
+           'video_roles': ['chosen', 'rejected'],
+           'videos_file_names': ['videos/chosen.mp4', 'videos/rejected.mp4']}
+    with pytest.raises(ValueError, match='missing rejected'):
+        select_freeform([row], tmp_path, 'train', 'visual', require_rejected=True)
+    (folder / 'rejected.mp4').touch()
+    item = select_freeform([row], tmp_path, 'train', 'visual', require_rejected=True)[0]
+    assert item['rejected_video_path'] == str(folder / 'rejected.mp4')
+    with pytest.raises(ValueError, match='identical'):
+        select_freeform([{**row, 'videos_file_names': ['videos/chosen.mp4'] * 2}],
+                        tmp_path, 'train', 'visual', require_rejected=True)
+    with pytest.raises(ValueError, match='missing rejected'):
+        select_freeform([{**row, 'videos_file_names': ['videos/chosen.mp4', '../outside.mp4']}],
+                        tmp_path, 'train', 'visual', require_rejected=True)

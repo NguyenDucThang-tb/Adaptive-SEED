@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import random
 import sys
 from pathlib import Path
@@ -20,8 +21,10 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--max-answer-tokens', type=int, default=128)
     parser.add_argument('--size', type=int, default=448)
-    parser.add_argument('--method', choices=['sft', 'kd_basic', 'onpolicy_gkd', 'adaptive'], default='adaptive')
+    parser.add_argument('--method', choices=['sft', 'kd_basic', 'onpolicy_gkd', 'adaptive', 'adaptive_visual_pref'], default='adaptive')
     parser.add_argument('--preference-signal', choices=['textual', 'visual'], default='textual')
+    parser.add_argument('--preference-beta', type=float, default=0.1)
+    parser.add_argument('--preference-weight', type=float, default=0.1)
     parser.add_argument('--manifest', help='Frozen subset manifest from prepare_countervid_subsets.py')
     parser.add_argument('--subset-size', type=int, help='Subset size within the manifest')
     parser.add_argument('--resume', action='store_true', help='Resume the checkpoint in --output')
@@ -33,6 +36,12 @@ def main():
         parser.error('--manifest and --subset-size must be supplied together')
     if args.stop_after is not None and not 1 <= args.stop_after < args.max_steps:
         parser.error('--stop-after must be between 1 and max-steps minus 1')
+    if args.method == 'adaptive_visual_pref' and args.preference_signal != 'visual':
+        parser.error('adaptive_visual_pref requires --preference-signal visual')
+    if not math.isfinite(args.preference_beta) or args.preference_beta <= 0:
+        parser.error('--preference-beta must be finite and positive')
+    if not math.isfinite(args.preference_weight) or args.preference_weight < 0:
+        parser.error('--preference-weight must be finite and nonnegative')
 
     import cv2
     import numpy as np
@@ -40,12 +49,13 @@ def main():
     from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
     from seed_video.data.countervid import load_freeform
-    from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss
+    from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss, visual_preference_loss
     from seed_video.training.countervid_checkpoint import save_checkpoint, load_checkpoint
 
     if not torch.cuda.is_available():
         raise RuntimeError('This training entry point requires a CUDA GPU')
-    items = load_freeform(args.data_root, 'train', args.preference_signal)
+    items = load_freeform(args.data_root, 'train', args.preference_signal,
+                          require_rejected=args.method == 'adaptive_visual_pref')
     if not items:
         raise RuntimeError('No training examples')
     if args.manifest:
@@ -106,19 +116,20 @@ def main():
                                      set_adapter=lambda state: set_peft_model_state_dict(model, state))
         print(f'Resumed checkpoint at step {start_step}', flush=True)
 
-    def inputs(item, count, tokens):
-        cap = cv2.VideoCapture(item['video_path'])
+    def inputs(item, count, tokens, video_path=None):
+        video_path = video_path or item['video_path']
+        cap = cv2.VideoCapture(video_path)
         try:
             length = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
             if not cap.isOpened() or length < 1:
-                raise RuntimeError(f"Cannot decode {item['video_path']}")
+                raise RuntimeError(f'Cannot decode {video_path}')
             frames = []
             for index in np.rint(np.linspace(0, length - 1, count)).astype(int):
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
                 ok, frame = cap.read()
                 if not ok:
-                    raise RuntimeError(f"Cannot decode frame {index}: {item['video_path']}")
+                    raise RuntimeError(f'Cannot decode frame {index}: {video_path}')
                 frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 frames.append(cv2.resize(frame, (args.size, args.size)))
         finally:
@@ -153,17 +164,28 @@ def main():
                 raise RuntimeError(f"Empty generated response: {item['id']}")
         input8, p8 = inputs(item, 8, ids)
         teacher = base = None
+        ref_rejected = input_rejected = None
+        if args.method == 'adaptive_visual_pref':
+            input_rejected, p_rejected = inputs(item, 8, ids, item['rejected_video_path'])
         if args.method != 'sft':
             input16, p16 = inputs(item, 16, ids)
             model.eval()
             with torch.no_grad(), model.disable_adapter():
                 teacher = model(**input16).logits[:, p16 - 1:p16 - 1 + ids.shape[1]].float()
-                if args.method == 'adaptive':
+                if args.method in ('adaptive', 'adaptive_visual_pref'):
                     base = model(**input8).logits[:, p8 - 1:p8 - 1 + ids.shape[1]].float()
+                if args.method == 'adaptive_visual_pref':
+                    ref_rejected = model(**input_rejected).logits[:, p_rejected - 1:p_rejected - 1 + ids.shape[1]].float()
         model.train()
         student = model(**input8).logits[:, p8 - 1:p8 - 1 + ids.shape[1]]
-        if args.method == 'adaptive':
+        if args.method in ('adaptive', 'adaptive_visual_pref'):
             loss, info = adaptive_sequence_loss(student, teacher, base, ids, torch.ones_like(ids))
+            if args.method == 'adaptive_visual_pref':
+                student_rejected = model(**input_rejected).logits[:, p_rejected - 1:p_rejected - 1 + ids.shape[1]]
+                pref, pref_info = visual_preference_loss(student, student_rejected, base, ref_rejected,
+                                                         ids, torch.ones_like(ids), beta=args.preference_beta)
+                loss = loss + args.preference_weight * pref
+                info.update(pref_info)
         else:
             loss, info = sequence_distillation_loss(student, teacher, ids, torch.ones_like(ids),
                                                      method=args.method)

@@ -5,7 +5,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss
+from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss, visual_preference_loss
 
 
 def test_gain_mask_and_gradient_isolation():
@@ -41,3 +41,29 @@ def test_sequence_methods_mask_and_detach(method):
     assert torch.isfinite(loss)
     assert student.grad[0, 2].abs().sum() == 0
     assert teacher.grad is None
+
+
+def test_visual_preference_detaches_reference_and_moves_correct_direction():
+    chosen = torch.zeros(1, 2, 3, requires_grad=True)
+    rejected = torch.zeros(1, 2, 3, requires_grad=True)
+    ref_chosen = torch.zeros(1, 2, 3, requires_grad=True)
+    ref_rejected = torch.zeros(1, 2, 3, requires_grad=True)
+    labels = torch.tensor([[1, -100]])
+    mask = torch.tensor([[1, 0]])
+    loss, stats = visual_preference_loss(chosen, rejected, ref_chosen, ref_rejected, labels, mask)
+    assert loss.item() == pytest.approx(0.693147, rel=1e-5)
+    assert stats['preference_advantage'].item() == 0
+    loss.backward()
+    assert chosen.grad[0, 0, 1] < 0
+    assert rejected.grad[0, 0, 1] > 0
+    assert chosen.grad[0, 1].abs().sum() == 0
+    assert rejected.grad[0, 1].abs().sum() == 0
+    assert ref_chosen.grad is None and ref_rejected.grad is None
+
+
+def test_visual_preference_invalid_inputs():
+    z = torch.zeros(1, 1, 3)
+    with pytest.raises(ValueError, match='positive'):
+        visual_preference_loss(z, z, z, z, torch.zeros(1, 1), torch.ones(1, 1), beta=0)
+    with pytest.raises(ValueError, match='at least one'):
+        visual_preference_loss(z, z, z, z, torch.zeros(1, 1), torch.zeros(1, 1))

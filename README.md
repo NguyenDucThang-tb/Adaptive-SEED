@@ -103,3 +103,28 @@ git push -u origin main
 ```
 
 Thay URL bằng repository của bạn. Chưa gán giấy phép mã nguồn; chủ sở hữu cần chọn license phù hợp trước khi phát hành công khai. Không kèm dữ liệu hoặc trọng số của bên thứ ba.
+# CounterVid Visual Preference Experiment
+
+`adaptive_visual_pref` is an experimental extension of the existing
+`adaptive` token-gain objective for CounterVid `A_freeform` visual pairs. It
+uses the chosen video with 16-frame frozen teacher and 8-frame student for the
+existing adaptive loss. For visual preference it also processes the rejected
+video with 8 frames. For the same prompt and answer, let `s+` and `s-` be the
+mean answer-token log probabilities under the student for the chosen and
+rejected videos, and `r+`, `r-` their corresponding frozen base-model scores.
+The additional loss is `-logsigmoid(beta * ((s+ - s-) - (r+ - r-)))`.
+The total is `adaptive_loss + preference_weight * preference_loss`. The
+defaults `beta=0.1` and `preference_weight=0.1` are experimental, not tuned
+or validated. They are configurable with `--preference-beta` and
+`--preference-weight` and recorded in run configuration.
+
+Run with `--method adaptive_visual_pref --preference-signal visual` and a
+visual-only manifest. PBS accepts `METHOD=adaptive_visual_pref`,
+`PREFERENCE_SIGNAL=visual`, `PREFERENCE_BETA`, and `PREFERENCE_WEIGHT`.
+This extension is not the original Adaptive algorithm or a reproduction of
+CounterVid MixDPO: it uses only visual pairs, averages token log probabilities,
+and adds the existing Adaptive token-gain loss. The selected answer is reused
+for both videos; rejected-answer text is not used. Checkpoint compatibility is
+bound to configuration and code hashes; resume old runs using their original
+checkout. Test this method on a GPU, including interrupted resume, before full
+training; CPU tests alone do not establish GPU correctness or quality.

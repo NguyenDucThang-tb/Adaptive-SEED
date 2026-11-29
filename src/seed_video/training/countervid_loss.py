@@ -5,6 +5,38 @@ import torch
 import torch.nn.functional as F
 
 
+def response_mean_logp(logits, labels, mask):
+    """Mean answer-token log likelihood per item; excludes prompt and padding."""
+    if logits.ndim != 3 or labels.shape != logits.shape[:2] or mask.shape != labels.shape:
+        raise ValueError('Invalid response dimensions')
+    valid = mask.bool()
+    if not valid.any(dim=1).all():
+        raise ValueError('Every response must have at least one token')
+    if ((labels[valid] < 0) | (labels[valid] >= logits.shape[-1])).any():
+        raise ValueError('Answer token outside vocabulary')
+    safe_labels = labels.masked_fill(~valid, 0).long()
+    token_logp = F.log_softmax(logits.float(), dim=-1).gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+    return (token_logp * valid).sum(dim=-1) / valid.sum(dim=-1)
+
+
+def visual_preference_loss(chosen, rejected, reference_chosen, reference_rejected, labels, mask, *, beta=0.1):
+    """Reference-adjusted pairwise loss using length-normalized response likelihoods."""
+    if not math.isfinite(beta) or beta <= 0:
+        raise ValueError('Preference beta must be positive and finite')
+    if not (chosen.shape == rejected.shape == reference_chosen.shape == reference_rejected.shape):
+        raise ValueError('Preference logits must have matching shapes')
+    chosen_logp = response_mean_logp(chosen, labels, mask)
+    rejected_logp = response_mean_logp(rejected, labels, mask)
+    ref_chosen = response_mean_logp(reference_chosen.detach(), labels, mask)
+    ref_rejected = response_mean_logp(reference_rejected.detach(), labels, mask)
+    advantage = (chosen_logp - rejected_logp) - (ref_chosen - ref_rejected)
+    loss = -F.logsigmoid(beta * advantage).mean()
+    return loss, {'preference_loss': loss.detach(),
+                  'preference_advantage': advantage.detach().mean(),
+                  'student_video_gap': (chosen_logp - rejected_logp).detach().mean(),
+                  'reference_video_gap': (ref_chosen - ref_rejected).detach().mean()}
+
+
 def sequence_distillation_loss(student, teacher, labels, mask, *, method, temperature=2.0):
     """SFT, forward-KL KD, or on-policy generalized JSD over response tokens."""
     if method not in ('sft', 'kd_basic', 'onpolicy_gkd', 'video_opd'):
