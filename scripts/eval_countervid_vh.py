@@ -2,6 +2,7 @@
 """Compare Qwen base and a CounterVid PEFT adapter on full VideoHallucer tasks."""
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -43,7 +44,19 @@ def read_pairs(root, tasks):
     return result
 
 
-def summarize(rows, models=('base', 'adaptive')):
+def parse_generated_answer(text):
+    """Require an unambiguous leading yes/no, with optional answer label."""
+    cleaned = text.strip()
+    cleaned = re.sub(r'^(?:answer\s*:\s*)', '', cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.lstrip(' \t\r\n"\'`*')
+    leading = re.match(r'^(yes|no)\b', cleaned, flags=re.IGNORECASE)
+    choices = {x.lower() for x in re.findall(r'\b(?:yes|no)\b', cleaned, flags=re.IGNORECASE)}
+    if not leading or len(choices) != 1:
+        return 'invalid'
+    return leading.group(1).lower()
+
+
+def summarize(rows, models=('base', 'adaptive'), include_invalid=False):
     summary = {}
     for task in sorted({row['task'] for row in rows}):
         selected = [row for row in rows if row['task'] == task]
@@ -59,6 +72,9 @@ def summarize(rows, models=('base', 'adaptive')):
                                for pair in pairs.values())
             summary[task][model] = dict(correct=correct, accuracy=correct / len(selected),
                                         pair_correct=pair_correct, pair_accuracy=pair_correct / len(pairs))
+            if include_invalid:
+                summary[task][model]['invalid_answers'] = sum(
+                    row[f'{model}_prediction'] == 'invalid' for row in selected)
     return summary
 
 
@@ -68,6 +84,8 @@ def main():
     parser.add_argument('--model', required=True)
     parser.add_argument('--adapter')
     parser.add_argument('--frames', type=int, default=8)
+    parser.add_argument('--protocol', choices=['margin', 'generate'], default='margin')
+    parser.add_argument('--max-new-tokens', type=int, default=16)
     parser.add_argument('--output', required=True)
     parser.add_argument('--tasks', nargs='+', choices=sorted(VH_TASKS), default=['TPH', 'ORH'])
     parser.add_argument('--limit-pairs', type=int, help='Smoke only: first N pairs per task')
@@ -78,6 +96,8 @@ def main():
         parser.error('Duplicate tasks')
     if args.frames < 2 or args.frames % 2:
         parser.error('--frames must be a positive even number')
+    if args.max_new_tokens < 1:
+        parser.error('--max-new-tokens must be positive')
     import cv2
     import numpy as np
     import torch
@@ -100,6 +120,10 @@ def main():
     no = processor.tokenizer.encode('No', add_special_tokens=False)[0]
     if yes == no:
         raise ValueError('Yes and No token IDs are identical')
+    token_ids = {word: processor.tokenizer.encode(word, add_special_tokens=False)
+                 for word in ('Yes', 'No', 'yes', 'no')}
+    if any(not ids for ids in token_ids.values()):
+        raise ValueError('Empty diagnostic tokenization')
     rows = []
     for item in items:
         cap = cv2.VideoCapture(item['video'])
@@ -126,24 +150,58 @@ def main():
             if args.adapter:
                 with model.disable_adapter():
                     base = model(**inp).logits[0, -1].float()
+                    base_generated = (model.generate(**inp, max_new_tokens=args.max_new_tokens,
+                                      do_sample=False, num_beams=1, use_cache=True)
+                                      if args.protocol == 'generate' else None)
                 adaptive = model(**inp).logits[0, -1].float()
-                predictions = (('base', base), ('adaptive', adaptive))
+                adaptive_generated = (model.generate(**inp, max_new_tokens=args.max_new_tokens,
+                                      do_sample=False, num_beams=1, use_cache=True)
+                                      if args.protocol == 'generate' else None)
+                predictions = (('base', base, base_generated), ('adaptive', adaptive, adaptive_generated))
             else:
                 base = model(**inp).logits[0, -1].float()
-                predictions = (('base', base),)
+                generated = (model.generate(**inp, max_new_tokens=args.max_new_tokens,
+                             do_sample=False, num_beams=1, use_cache=True)
+                             if args.protocol == 'generate' else None)
+                predictions = (('base', base, generated),)
         row = dict(item)
-        for name, logits in predictions:
+        for name, logits, generated in predictions:
             margin = (logits[yes] - logits[no]).item()
             if not np.isfinite(margin):
                 raise ValueError(f'Nonfinite {name} margin: {item["pair_id"]}')
             row[f'{name}_margin'] = margin
-            row[f'{name}_prediction'] = 'yes' if margin > 0 else 'no'
+            if args.protocol == 'margin':
+                row[f'{name}_prediction'] = 'yes' if margin > 0 else 'no'
+            else:
+                raw = processor.tokenizer.decode(generated[0, inp['input_ids'].shape[1]:],
+                                                 skip_special_tokens=True)
+                row[f'{name}_raw_output'] = raw
+                row[f'{name}_prediction'] = parse_generated_answer(raw)
+                row[f'{name}_margin_prediction'] = 'yes' if margin > 0 else 'no'
+                row[f'{name}_first_token_logits'] = {word: logits[ids[0]].item()
+                                                       for word, ids in token_ids.items()}
         rows.append(row)
         print(json.dumps(row), flush=True)
-    summary = summarize(rows, ('base', 'adaptive') if args.adapter else ('base',))
+    summary = summarize(rows, ('base', 'adaptive') if args.adapter else ('base',),
+                        include_invalid=args.protocol == 'generate')
     metadata = dict(model=args.model, adapter=args.adapter, tasks=args.tasks, frames=args.frames, size=448,
                     yes_token=yes, no_token=no, limit_pairs=args.limit_pairs,
-                    protocol='first-token Yes/No margin', results=summary)
+                    protocol=('first-token Yes/No margin' if args.protocol == 'margin'
+                              else 'greedy generation with strict Yes/No parser'), results=summary)
+    if args.protocol == 'generate':
+        metadata.update(max_new_tokens=args.max_new_tokens, do_sample=False, num_beams=1,
+                        invalid_policy='counted incorrect in question and pair accuracy',
+                        diagnostic_token_ids=token_ids,
+                        diagnostic_note='first token logit only; IDs may have multiple tokens')
+        for task, result in summary.items():
+            task_rows = [row for row in rows if row['task'] == task]
+            for name in ('base', 'adaptive') if args.adapter else ('base',):
+                result[name]['margin_wrong_generate_correct'] = sum(
+                    row[f'{name}_margin_prediction'] != row['answer'] and
+                    row[f'{name}_prediction'] == row['answer'] for row in task_rows)
+                result[name]['margin_correct_generate_wrong_or_invalid'] = sum(
+                    row[f'{name}_margin_prediction'] == row['answer'] and
+                    row[f'{name}_prediction'] != row['answer'] for row in task_rows)
     (out / 'predictions.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
     (out / 'summary.json').write_text(json.dumps(metadata, indent=2) + '\n')
     print('EVALUATION COMPLETE:', json.dumps(metadata), flush=True)

@@ -9,6 +9,8 @@ set -euo pipefail
 : "${VH_DATA:?VH_DATA is required}"
 : "${OUT:?OUT is required}"
 FRAMES=${FRAMES:-8}
+EVAL_PROTOCOL=${EVAL_PROTOCOL:-margin}
+MAX_NEW_TOKENS=${MAX_NEW_TOKENS:-16}
 ARCHIVE=${ARCHIVE:-/g/data/hn98/$USER/envs/adaptive_seed_qwen25_videomme_20261114_v2.tar.gz}
 MODEL=${MODEL:-/g/data/hn98/$USER/models/hf_cache_qwen25/models--Qwen--Qwen2.5-VL-7B-Instruct/snapshots/cc594898137f460bfe9f0759e9844b3ce807cfb5}
 test -r "$ARCHIVE"
@@ -25,7 +27,8 @@ export PYTHONNOUSERSITE=1
 "$PBS_JOBFS/env/bin/python" "$PBS_JOBFS/env/bin/conda-unpack"
 echo "PBS_JOBID=$PBS_JOBID"
 git rev-parse HEAD
-ARGS=(--data-root "$VH_DATA" --model "$MODEL" --output "$OUT" --tasks TPH ORH --frames "$FRAMES")
+ARGS=(--data-root "$VH_DATA" --model "$MODEL" --output "$OUT" --tasks TPH ORH --frames "$FRAMES"
+      --protocol "$EVAL_PROTOCOL" --max-new-tokens "$MAX_NEW_TOKENS")
 if [[ -n "${ADAPTER:-}" ]]; then
   ARGS+=(--adapter "$ADAPTER")
 fi
