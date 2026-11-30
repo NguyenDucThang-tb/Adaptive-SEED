@@ -11,6 +11,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 
+def validate_method_steps(method, max_steps, sample_count):
+    if method == 'video_opd_epoch0' and max_steps > sample_count:
+        raise ValueError('video_opd_epoch0 is limited to one pass; TVDF for later epochs is not implemented')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-root', required=True)
@@ -21,7 +26,7 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--max-answer-tokens', type=int, default=128)
     parser.add_argument('--size', type=int, default=448)
-    parser.add_argument('--method', choices=['sft', 'kd_basic', 'onpolicy_gkd', 'adaptive', 'adaptive_visual_pref'], default='adaptive')
+    parser.add_argument('--method', choices=['sft', 'kd_basic', 'onpolicy_gkd', 'video_opd_epoch0', 'seed_sequence', 'adaptive', 'adaptive_visual_pref'], default='adaptive')
     parser.add_argument('--preference-signal', choices=['textual', 'visual'], default='textual')
     parser.add_argument('--preference-beta', type=float, default=0.1)
     parser.add_argument('--preference-weight', type=float, default=0.1)
@@ -49,8 +54,9 @@ def main():
     from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
     from seed_video.data.countervid import load_freeform
-    from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss, visual_preference_loss
-    from seed_video.training.countervid_checkpoint import save_checkpoint, load_checkpoint
+    from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss, visual_preference_loss, seed_sequence_loss
+    from seed_video.training.countervid_checkpoint import save_checkpoint, load_checkpoint, atomic_save
+    from seed_video.training.countervid_seed import confidence_betas
 
     if not torch.cuda.is_available():
         raise RuntimeError('This training entry point requires a CUDA GPU')
@@ -73,6 +79,7 @@ def main():
         if len(ids) != args.subset_size or len(set(ids)) != len(ids) or any(i not in by_id for i in ids):
             raise ValueError('Invalid subset IDs')
         items = [by_id[i] for i in ids]
+    validate_method_steps(args.method, args.max_steps, len(items))
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     random.shuffle(items)
@@ -88,14 +95,22 @@ def main():
         for path in (Path(__file__).resolve(),
                      repo_root / 'src/seed_video/data/countervid.py',
                      repo_root / 'src/seed_video/training/countervid_loss.py',
-                     repo_root / 'src/seed_video/training/countervid_checkpoint.py')
+                     repo_root / 'src/seed_video/training/countervid_checkpoint.py',
+                     repo_root / 'src/seed_video/training/countervid_seed.py')
     }
     if args.manifest:
         config['manifest_sha256'] = hashlib.sha256(Path(args.manifest).read_bytes()).hexdigest()
+    if args.method == 'seed_sequence':
+        config['seed_calibration'] = {'confidence': 'base_8f_first_token_max_log_probability',
+                                      'betas': [1.1, 0.8, 0.6, 0.4], 'gamma': 0.1,
+                                      'teacher': 'base_16f', 'loss': 'token_reverse_kl_plus_ce'}
     checkpoint = output / 'training_checkpoint.pt'
+    calibration_path = output / 'seed_calibration.pt'
     if args.resume:
-        if not checkpoint.is_file():
+        if not checkpoint.is_file() and not (args.method == 'seed_sequence' and (output / 'config.json').is_file()):
             raise FileNotFoundError(f'No checkpoint to resume: {checkpoint}')
+        if json.loads((output / 'config.json').read_text()) != config:
+            raise ValueError('Output configuration does not match this run')
     else:
         output.mkdir(parents=True, exist_ok=False)
         (output / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
@@ -111,7 +126,7 @@ def main():
     model.enable_input_require_grads()
     opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
     start_step = 0
-    if args.resume:
+    if args.resume and checkpoint.is_file():
         start_step = load_checkpoint(checkpoint, config=config, optimizer=opt,
                                      set_adapter=lambda state: set_peft_model_state_dict(model, state))
         print(f'Resumed checkpoint at step {start_step}', flush=True)
@@ -145,13 +160,45 @@ def main():
         batch['attention_mask'] = torch.cat((batch['attention_mask'], torch.ones_like(tokens)), dim=1)
         return batch, prompt_len
 
+    seed_betas = None
+    if args.method == 'seed_sequence':
+        progress = {}
+        if calibration_path.is_file():
+            state = torch.load(calibration_path, map_location='cpu', weights_only=False)
+            if state.get('config') != config:
+                raise ValueError('Calibration configuration does not match this run')
+            progress = state['confidences']
+        item_ids = {item['id'] for item in items}
+        if not set(progress).issubset(item_ids):
+            raise ValueError('Calibration IDs do not match the training subset')
+        if start_step and set(progress) != item_ids:
+            raise ValueError('Training checkpoint requires complete matching SEED calibration')
+        model.eval()
+        for item in items:
+            if item['id'] in progress:
+                continue
+            empty = torch.empty((1, 0), dtype=torch.long, device='cuda')
+            inp, _ = inputs(item, 8, empty)
+            with torch.no_grad(), model.disable_adapter():
+                logits = model(**inp).logits[0, -1].float()
+                confidence = torch.log_softmax(logits, -1).max().item()
+            if not math.isfinite(confidence):
+                raise FloatingPointError(f"Nonfinite confidence: {item['id']}")
+            progress[item['id']] = confidence
+            if len(progress) % 25 == 0:
+                atomic_save(calibration_path, {'config': config, 'confidences': progress})
+                print(f'SEED calibration: {len(progress)}/{len(items)}', flush=True)
+        atomic_save(calibration_path, {'config': config, 'confidences': progress})
+        seed_betas, cuts = confidence_betas(progress)
+        print(f'SEED train-only calibration complete: {len(progress)} items; cuts={cuts}', flush=True)
+
     for step in range(start_step, args.max_steps):
         item = items[step % len(items)]
         ids = processor.tokenizer(item['answer'], add_special_tokens=False,
                                   return_tensors='pt')['input_ids'][:, :args.max_answer_tokens].to('cuda')
         if ids.shape[1] == 0:
             raise RuntimeError(f"Empty answer tokens: {item['id']}")
-        if args.method == 'onpolicy_gkd':
+        if args.method in ('onpolicy_gkd', 'video_opd_epoch0'):
             empty = ids[:, :0]
             generation_input, prompt_len = inputs(item, 8, empty)
             model.eval()
@@ -172,13 +219,19 @@ def main():
             model.eval()
             with torch.no_grad(), model.disable_adapter():
                 teacher = model(**input16).logits[:, p16 - 1:p16 - 1 + ids.shape[1]].float()
-                if args.method in ('adaptive', 'adaptive_visual_pref'):
+                if args.method in ('adaptive', 'adaptive_visual_pref', 'seed_sequence'):
                     base = model(**input8).logits[:, p8 - 1:p8 - 1 + ids.shape[1]].float()
                 if args.method == 'adaptive_visual_pref':
                     ref_rejected = model(**input_rejected).logits[:, p_rejected - 1:p_rejected - 1 + ids.shape[1]].float()
         model.train()
         student = model(**input8).logits[:, p8 - 1:p8 - 1 + ids.shape[1]]
-        if args.method in ('adaptive', 'adaptive_visual_pref'):
+        if args.method == 'seed_sequence':
+            use_teacher = torch.rand((), device='cuda').item() < 0.1
+            loss, info = seed_sequence_loss(student, teacher, base, ids, torch.ones_like(ids),
+                                            beta=seed_betas[item['id']], use_teacher_targets=use_teacher)
+            info.update(beta=torch.tensor(seed_betas[item['id']]),
+                        teacher_target=torch.tensor(int(use_teacher)))
+        elif args.method in ('adaptive', 'adaptive_visual_pref'):
             loss, info = adaptive_sequence_loss(student, teacher, base, ids, torch.ones_like(ids))
             if args.method == 'adaptive_visual_pref':
                 student_rejected = model(**input_rejected).logits[:, p_rejected - 1:p_rejected - 1 + ids.shape[1]]
@@ -187,8 +240,9 @@ def main():
                 loss = loss + args.preference_weight * pref
                 info.update(pref_info)
         else:
+            method = 'video_opd' if args.method == 'video_opd_epoch0' else args.method
             loss, info = sequence_distillation_loss(student, teacher, ids, torch.ones_like(ids),
-                                                     method=args.method)
+                                                     method=method)
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite loss at step {step + 1}: {item['id']}")
         loss.backward()

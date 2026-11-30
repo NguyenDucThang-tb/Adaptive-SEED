@@ -21,7 +21,7 @@ PREFERENCE_BETA=${PREFERENCE_BETA:-0.1}
 PREFERENCE_WEIGHT=${PREFERENCE_WEIGHT:-0.1}
 
 case "$MODE" in resume_smoke|train|resume) ;; *) echo "Unknown MODE=$MODE" >&2; exit 2;; esac
-case "$METHOD" in adaptive|kd_basic|adaptive_visual_pref) ;; *) echo "Unsupported METHOD=$METHOD" >&2; exit 2;; esac
+case "$METHOD" in adaptive|kd_basic|onpolicy_gkd|video_opd_epoch0|seed_sequence|adaptive_visual_pref) ;; *) echo "Unsupported METHOD=$METHOD" >&2; exit 2;; esac
 case "$PREFERENCE_SIGNAL" in textual|visual) ;; *) echo "Unsupported PREFERENCE_SIGNAL=$PREFERENCE_SIGNAL" >&2; exit 2;; esac
 if [[ "$METHOD" == adaptive_visual_pref && "$PREFERENCE_SIGNAL" != visual ]]; then
   echo 'adaptive_visual_pref requires PREFERENCE_SIGNAL=visual' >&2
@@ -41,7 +41,7 @@ export PYTHONNOUSERSITE=1
 "$ENV_ROOT/bin/python" "$ENV_ROOT/bin/conda-unpack"
 if [[ ! -e "$MANIFEST" && "$MODE" == resume_smoke ]]; then
   "$ENV_ROOT/bin/python" scripts/prepare_countervid_subsets.py \
-    --data-root "$DATA" --output "$MANIFEST" --seed 42 --sizes 1000 2000 \
+    --data-root "$DATA" --output "$MANIFEST" --seed 42 --sizes 1000 2000 "$SUBSET_SIZE" \
     --preference-signal "$PREFERENCE_SIGNAL"
 fi
 test -r "$MANIFEST"

@@ -128,3 +128,28 @@ for both videos; rejected-answer text is not used. Checkpoint compatibility is
 bound to configuration and code hashes; resume old runs using their original
 checkout. Test this method on a GPU, including interrupted resume, before full
 training; CPU tests alone do not establish GPU correctness or quality.
+# CounterVid Sequence Distillation Arms
+
+For separately prepared `textual` or `visual` chosen-video manifests, the PBS
+runner accepts `kd_basic`, `onpolicy_gkd`, `video_opd_epoch0`, and
+`seed_sequence`. All use the frozen Qwen base with 16 frames as teacher and
+the LoRA student with 8 frames. They are sequence adaptations, not exact
+reproductions of the original yes/no teacher-view experiments.
+
+`video_opd_epoch0` samples a student response and minimizes reverse KL against
+the teacher. It is restricted to one pass over the selected subset: original
+Video-OPD's teacher-correctness and disagreement TVDF selection is not applied
+in epoch zero and is not implemented for subsequent epochs here. Do not
+report it as full multi-epoch Video-OPD.
+
+`seed_sequence` first calibrates the frozen 8-frame base's first-token maximum
+log probability on the selected train subset only, using four quantile groups
+and beta values `(1.1, 0.8, 0.6, 0.4)`. Calibration progress is written to
+`seed_calibration.pt` under the run output; it must remain available during
+resume. Its teacher target is `base_8 + beta * (teacher_16 - base_8)` per
+response token. Loss is reverse KL plus CE; with probability 0.1 the CE target
+is sampled from that teacher distribution, otherwise it is the reference
+answer. It does not implement the foreground/TCD-composed teacher from the
+original yes/no SEED. Neither method uses validation or VideoHallucer for
+calibration. Use distinct output paths and manifests for the textual and
+visual runs, and run GPU smoke/resume tests before full training.

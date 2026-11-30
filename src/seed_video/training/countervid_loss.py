@@ -37,6 +37,36 @@ def visual_preference_loss(chosen, rejected, reference_chosen, reference_rejecte
                   'reference_video_gap': (ref_chosen - ref_rejected).detach().mean()}
 
 
+def seed_sequence_loss(student, teacher, base, labels, mask, *, beta, use_teacher_targets=False, generator=None):
+    """SEED-style token loss; beta must be calibrated on the train split.
+
+    This operates on full answer sequences and is not the original yes/no SEED.
+    The caller supplies a beta computed from frozen train-only confidence bins.
+    """
+    if not math.isfinite(beta) or beta < 0:
+        raise ValueError('beta must be finite and nonnegative')
+    if student.ndim != 3 or student.shape != teacher.shape or student.shape != base.shape:
+        raise ValueError('logits must have matching [batch, tokens, vocab] shapes')
+    if labels.shape != student.shape[:2] or mask.shape != labels.shape:
+        raise ValueError('labels and mask must match the logits token dimensions')
+    valid = mask.bool()
+    if not valid.any():
+        raise ValueError('answer mask must contain at least one token')
+    targets = labels[valid].long()
+    if (targets < 0).any() or (targets >= student.shape[-1]).any():
+        raise ValueError('answer token outside vocabulary')
+    b = base.detach()[valid].float()
+    t = teacher.detach()[valid].float()
+    target_logits = b + beta * (t - b)
+    student_logp = F.log_softmax(student[valid].float(), -1)
+    target_logp = F.log_softmax(target_logits, -1)
+    rkl = (student_logp.exp() * (student_logp - target_logp)).sum(-1).mean()
+    if use_teacher_targets:
+        targets = torch.multinomial(target_logp.exp(), 1, generator=generator).squeeze(-1)
+    ce = -student_logp.gather(-1, targets.unsqueeze(-1)).mean()
+    return rkl + ce, {'rkl': rkl.detach(), 'ce': ce.detach()}
+
+
 def sequence_distillation_loss(student, teacher, labels, mask, *, method, temperature=2.0):
     """SFT, forward-KL KD, or on-policy generalized JSD over response tokens."""
     if method not in ('sft', 'kd_basic', 'onpolicy_gkd', 'video_opd'):

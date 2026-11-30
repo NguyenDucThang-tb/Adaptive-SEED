@@ -5,7 +5,7 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss, visual_preference_loss
+from seed_video.training.countervid_loss import adaptive_sequence_loss, sequence_distillation_loss, visual_preference_loss, seed_sequence_loss
 
 
 def test_gain_mask_and_gradient_isolation():
@@ -67,3 +67,27 @@ def test_visual_preference_invalid_inputs():
         visual_preference_loss(z, z, z, z, torch.zeros(1, 1), torch.ones(1, 1), beta=0)
     with pytest.raises(ValueError, match='at least one'):
         visual_preference_loss(z, z, z, z, torch.zeros(1, 1), torch.zeros(1, 1))
+
+
+def test_seed_sequence_masks_and_detaches_teacher():
+    student = torch.randn(1, 2, 4, requires_grad=True)
+    teacher = torch.randn(1, 2, 4, requires_grad=True)
+    base = torch.randn(1, 2, 4, requires_grad=True)
+    loss, info = seed_sequence_loss(student, teacher, base, torch.tensor([[2, -100]]),
+                                    torch.tensor([[1, 0]]), beta=0.8)
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(info['rkl'])
+    assert student.grad[0, 0].abs().sum() > 0
+    assert student.grad[0, 1].abs().sum() == 0
+    assert teacher.grad is None and base.grad is None
+
+
+def test_seed_sequence_sampled_targets_are_reproducible():
+    z = torch.zeros(1, 2, 3)
+    labels = torch.tensor([[0, 1]])
+    mask = torch.ones_like(labels)
+    a, _ = seed_sequence_loss(z, z, z, labels, mask, beta=0.4, use_teacher_targets=True,
+                              generator=torch.Generator().manual_seed(42))
+    b, _ = seed_sequence_loss(z, z, z, labels, mask, beta=0.4, use_teacher_targets=True,
+                              generator=torch.Generator().manual_seed(42))
+    assert torch.equal(a, b)

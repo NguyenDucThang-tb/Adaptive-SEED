@@ -5,17 +5,21 @@ from pathlib import Path
 import torch
 
 
-def save_checkpoint(path, *, config, step, adapter, optimizer):
+def atomic_save(path, state):
     path = Path(path)
-    state = {'version': 1, 'config': config, 'step': step, 'adapter': adapter,
-             'optimizer': optimizer.state_dict(), 'cpu_rng': torch.get_rng_state(),
-             'cuda_rng': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
     temporary = path.with_name(path.name + f'.tmp.{os.getpid()}')
     try:
         torch.save(state, temporary)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def save_checkpoint(path, *, config, step, adapter, optimizer):
+    state = {'version': 1, 'config': config, 'step': step, 'adapter': adapter,
+             'optimizer': optimizer.state_dict(), 'cpu_rng': torch.get_rng_state(),
+             'cuda_rng': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+    atomic_save(path, state)
 
 
 def load_checkpoint(path, *, config, optimizer, set_adapter):
