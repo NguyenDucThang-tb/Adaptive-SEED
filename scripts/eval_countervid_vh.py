@@ -9,6 +9,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from seed_video.data.transfer import VH_TASKS
 
 
+def resolve_vision(model):
+    base = model.get_base_model()
+    for obj in (base, getattr(base, 'model', None)):
+        if obj is not None:
+            for name in ('visual', 'vision_tower'):
+                vision = getattr(obj, name, None)
+                if vision is not None:
+                    return vision
+    raise RuntimeError('Cannot find Qwen vision encoder')
+
+
 def read_pairs(root, tasks):
     root = Path(root)
     result = []
@@ -67,11 +78,18 @@ def main():
     parser.add_argument('--data-root', required=True)
     parser.add_argument('--model', required=True)
     parser.add_argument('--adapter')
+    parser.add_argument('--forse-benchmark', help='Benchmark checkout containing src/methods/positive_feature')
+    parser.add_argument('--birefnet-checkpoint', help='Local BiRefNet checkpoint for offline evaluation')
+    parser.add_argument('--forse-alpha', type=float, default=0.4)
+    parser.add_argument('--forse-alpha-s', type=float, default=0.4)
+    parser.add_argument('--forse-beta', type=float, default=0.4)
     parser.add_argument('--frames', type=int, default=8)
     parser.add_argument('--output', required=True)
     parser.add_argument('--tasks', nargs='+', choices=sorted(VH_TASKS), default=['TPH', 'ORH'])
     parser.add_argument('--limit-pairs', type=int, help='Smoke only: first N pairs per task')
     args = parser.parse_args()
+    if bool(args.forse_benchmark) != bool(args.birefnet_checkpoint) or (args.forse_benchmark and not args.adapter):
+        parser.error('--forse-benchmark and --birefnet-checkpoint require each other and --adapter')
     if args.limit_pairs is not None and args.limit_pairs < 1:
         parser.error('--limit-pairs must be positive')
     if len(set(args.tasks)) != len(args.tasks):
@@ -96,6 +114,19 @@ def main():
     if args.adapter:
         model = PeftModel.from_pretrained(model, args.adapter, is_trainable=False)
     model.eval()
+    forse = None
+    if args.forse_benchmark:
+        import hashlib
+        import importlib.util
+        path = Path(args.forse_benchmark) / 'src/methods/positive_feature/enhancement.py'
+        spec = importlib.util.spec_from_file_location('forse_benchmark_enhancement', path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        config = module.PositiveFeatureConfig(alpha=args.forse_alpha, alpha_s=args.forse_alpha_s, beta=args.forse_beta)
+        segmentation, transform = module.ensure_birefnet_loaded({}, args.birefnet_checkpoint, 'cuda', torch)
+        vision = resolve_vision(model)
+        forse = (module, config, segmentation, transform, vision, hashlib.sha256(path.read_bytes()).hexdigest())
     yes = processor.tokenizer.encode('Yes', add_special_tokens=False)[0]
     no = processor.tokenizer.encode('No', add_special_tokens=False)[0]
     if yes == no:
@@ -131,7 +162,44 @@ def main():
             else:
                 base = model(**inp).logits[0, -1].float()
                 predictions = (('base', base),)
+            if forse:
+                module, config, segmentation, transform, vision, _ = forse
+                grid = inp['video_grid_thw']
+                if grid.shape[0] != 1:
+                    raise ValueError('FoRSE requires exactly one video grid')
+                t, h, w = (int(x) for x in grid[0].tolist())
+                merge = int(processor.image_processor.merge_size)
+                if h % merge or w % merge:
+                    raise ValueError('Incompatible spatial merge size')
+                h, w = h // merge, w // merge
+                fg = module.compute_birefnet_foreground(
+                    frames, t, h, w, segmentation, transform, torch, 'cuda',
+                    thr=config.foreground_threshold, kernel=config.foreground_morph_kernel,
+                    batch_size=config.birefnet_batch_size, temporal_stride=2)
+                audit = {'calls': 0}
+                def hook(_mod, _inputs, output):
+                    if not torch.is_tensor(output):
+                        raise TypeError('Unsupported vision output; refusing to skip FoRSE')
+                    shape = output.shape
+                    if output.numel() != t * h * w * shape[-1]:
+                        raise ValueError('Unexpected vision token count')
+                    enhanced, diagnostics = module.enhance_visual_embeddings(
+                        output.reshape(t, h * w, shape[-1]).float(), fg.float(), config, torch)
+                    audit['calls'] += 1
+                    audit['diagnostics'] = diagnostics
+                    return enhanced.reshape(shape).to(output.dtype)
+                handle = vision.register_forward_hook(hook)
+                try:
+                    enhanced_logits = model(**inp).logits[0, -1].float()
+                finally:
+                    handle.remove()
+                if audit['calls'] != 1:
+                    raise RuntimeError(f"FoRSE hook called {audit['calls']} times")
+                predictions += (('forse', enhanced_logits),)
         row = dict(item)
+        if forse:
+            row['forse_hook_calls'] = audit['calls']
+            row['forse_logit_max_abs_delta'] = (enhanced_logits - adaptive).abs().max().item()
         for name, logits in predictions:
             margin = (logits[yes] - logits[no]).item()
             if not np.isfinite(margin):
@@ -140,10 +208,15 @@ def main():
             row[f'{name}_prediction'] = 'yes' if margin > 0 else 'no'
         rows.append(row)
         print(json.dumps(row), flush=True)
-    summary = summarize(rows, ('base', 'adaptive') if args.adapter else ('base',))
+    models = ('base', 'adaptive', 'forse') if forse else (('base', 'adaptive') if args.adapter else ('base',))
+    summary = summarize(rows, models)
     metadata = dict(model=args.model, adapter=args.adapter, tasks=args.tasks, frames=args.frames, size=448,
                     yes_token=yes, no_token=no, limit_pairs=args.limit_pairs,
                     protocol='first-token Yes/No margin', results=summary)
+    if forse:
+        metadata['forse'] = dict(benchmark=args.forse_benchmark, implementation_sha256=forse[-1],
+                                 checkpoint=args.birefnet_checkpoint, alpha=args.forse_alpha,
+                                 alpha_s=args.forse_alpha_s, beta=args.forse_beta)
     (out / 'predictions.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
     (out / 'summary.json').write_text(json.dumps(metadata, indent=2) + '\n')
     print('EVALUATION COMPLETE:', json.dumps(metadata), flush=True)

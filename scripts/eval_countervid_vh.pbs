@@ -32,4 +32,10 @@ fi
 if [[ -n "${LIMIT_PAIRS:-}" ]]; then
   ARGS+=(--limit-pairs "$LIMIT_PAIRS")
 fi
+if [[ -n "${FORSE_BENCHMARK:-}" ]]; then
+  : "${BIREFNET_CHECKPOINT:?BIREFNET_CHECKPOINT is required with FORSE_BENCHMARK}"
+  ARGS+=(--forse-benchmark "$FORSE_BENCHMARK" --birefnet-checkpoint "$BIREFNET_CHECKPOINT"
+         --forse-alpha "${FORSE_ALPHA:-0.4}" --forse-alpha-s "${FORSE_ALPHA_S:-0.4}"
+         --forse-beta "${FORSE_BETA:-0.4}")
+fi
 "$PBS_JOBFS/env/bin/python" -u scripts/eval_countervid_vh.py "${ARGS[@]}"

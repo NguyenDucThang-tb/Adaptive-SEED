@@ -1,5 +1,6 @@
 import importlib.util
 import json
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -31,3 +32,12 @@ def test_pair_loading_and_metrics(tmp_path):
     assert base_only['base']['pair_accuracy'] == 1
     with pytest.raises(ValueError):
         module.summarize(rows[:1])
+
+
+def test_resolve_vision_supports_both_qwen_layouts():
+    vision = object()
+    for base in (SimpleNamespace(visual=vision),
+                 SimpleNamespace(model=SimpleNamespace(visual=vision))):
+        assert module.resolve_vision(SimpleNamespace(get_base_model=lambda: base)) is vision
+    with pytest.raises(RuntimeError):
+        module.resolve_vision(SimpleNamespace(get_base_model=lambda: SimpleNamespace()))
