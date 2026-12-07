@@ -190,15 +190,20 @@ def main():
                     return enhanced.reshape(shape).to(output.dtype)
                 handle = vision.register_forward_hook(hook)
                 try:
+                    with model.disable_adapter():
+                        base_forse_logits = model(**inp).logits[0, -1].float()
+                    if audit['calls'] != 1:
+                        raise RuntimeError(f"Base FoRSE hook called {audit['calls']} times")
                     enhanced_logits = model(**inp).logits[0, -1].float()
                 finally:
                     handle.remove()
-                if audit['calls'] != 1:
+                if audit['calls'] != 2:
                     raise RuntimeError(f"FoRSE hook called {audit['calls']} times")
-                predictions += (('forse', enhanced_logits),)
+                predictions += (('base_forse', base_forse_logits), ('forse', enhanced_logits))
         row = dict(item)
         if forse:
             row['forse_hook_calls'] = audit['calls']
+            row['base_forse_logit_max_abs_delta'] = (base_forse_logits - base).abs().max().item()
             row['forse_logit_max_abs_delta'] = (enhanced_logits - adaptive).abs().max().item()
         for name, logits in predictions:
             margin = (logits[yes] - logits[no]).item()
@@ -208,7 +213,7 @@ def main():
             row[f'{name}_prediction'] = 'yes' if margin > 0 else 'no'
         rows.append(row)
         print(json.dumps(row), flush=True)
-    models = ('base', 'adaptive', 'forse') if forse else (('base', 'adaptive') if args.adapter else ('base',))
+    models = ('base', 'base_forse', 'adaptive', 'forse') if forse else (('base', 'adaptive') if args.adapter else ('base',))
     summary = summarize(rows, models)
     metadata = dict(model=args.model, adapter=args.adapter, tasks=args.tasks, frames=args.frames, size=448,
                     yes_token=yes, no_token=no, limit_pairs=args.limit_pairs,

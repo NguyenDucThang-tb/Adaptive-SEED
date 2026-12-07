@@ -30,6 +30,11 @@ def test_pair_loading_and_metrics(tmp_path):
     base_only = module.summarize(rows, ('base',))['TPH']
     assert 'adaptive' not in base_only
     assert base_only['base']['pair_accuracy'] == 1
+    for row in rows:
+        row['base_forse_prediction'] = row['answer']
+        row['forse_prediction'] = row['answer']
+    four = module.summarize(rows, ('base', 'base_forse', 'adaptive', 'forse'))['TPH']
+    assert four['base_forse']['pair_accuracy'] == 1
     with pytest.raises(ValueError):
         module.summarize(rows[:1])
 
