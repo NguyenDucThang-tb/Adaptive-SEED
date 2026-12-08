@@ -21,10 +21,10 @@ PREFERENCE_BETA=${PREFERENCE_BETA:-0.1}
 PREFERENCE_WEIGHT=${PREFERENCE_WEIGHT:-0.1}
 
 case "$MODE" in resume_smoke|train|resume) ;; *) echo "Unknown MODE=$MODE" >&2; exit 2;; esac
-case "$METHOD" in adaptive|kd_basic|adaptive_visual_pref) ;; *) echo "Unsupported METHOD=$METHOD" >&2; exit 2;; esac
+case "$METHOD" in adaptive|kd_basic|adaptive_visual_pref|tact|tact_kd) ;; *) echo "Unsupported METHOD=$METHOD" >&2; exit 2;; esac
 case "$PREFERENCE_SIGNAL" in textual|visual) ;; *) echo "Unsupported PREFERENCE_SIGNAL=$PREFERENCE_SIGNAL" >&2; exit 2;; esac
-if [[ "$METHOD" == adaptive_visual_pref && "$PREFERENCE_SIGNAL" != visual ]]; then
-  echo 'adaptive_visual_pref requires PREFERENCE_SIGNAL=visual' >&2
+if [[ "$METHOD" =~ ^(adaptive_visual_pref|tact|tact_kd)$ && "$PREFERENCE_SIGNAL" != visual ]]; then
+  echo "$METHOD requires PREFERENCE_SIGNAL=visual" >&2
   exit 2
 fi
 test -r "$ARCHIVE"
@@ -54,6 +54,17 @@ ARGS=(--data-root "$DATA" --model "$MODEL" --output "$OUT"
       --method "$METHOD" --seed 42 --preference-signal "$PREFERENCE_SIGNAL")
 if [[ "$METHOD" == adaptive_visual_pref ]]; then
   ARGS+=(--preference-beta "$PREFERENCE_BETA" --preference-weight "$PREFERENCE_WEIGHT")
+fi
+if [[ "$METHOD" == tact || "$METHOD" == tact_kd ]]; then
+  ARGS+=(--pos-alpha "${POS_ALPHA:-0.8}" --pos-alpha-s "${POS_ALPHA_S:-0.8}"
+         --pos-beta "${POS_BETA:-0.4}")
+  if [[ "$METHOD" == tact && -n "${BIREFNET_CHECKPOINT:-}" ]]; then
+    ARGS+=(--birefnet "$BIREFNET_CHECKPOINT")
+  fi
+  if [[ "${POSITIVE_BACKEND:-tact}" == benchmark_forse ]]; then
+    : "${FORSE_IMPLEMENTATION:?FORSE_IMPLEMENTATION is required}"
+    ARGS+=(--positive-backend benchmark_forse --forse-implementation "$FORSE_IMPLEMENTATION")
+  fi
 fi
 SCRIPT=scripts/train_countervid_adaptive.py
 case "$MODE" in

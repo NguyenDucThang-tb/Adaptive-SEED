@@ -8,6 +8,9 @@ raster foreground mask would be misaligned.
 import contextlib
 import hashlib
 import os
+import importlib.util
+import sys
+from pathlib import Path
 
 import torch
 
@@ -103,3 +106,56 @@ class Foreground:
             os.replace(temporary, path)
             grid = grid.float()
         return binarize_foreground(grid, self.config)
+
+
+def load_benchmark_forse(path):
+    path = Path(path).resolve()
+    spec = importlib.util.spec_from_file_location('seed_benchmark_forse', path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f'Cannot load FoRSE: {path}')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class BenchmarkFoRSEEnhancer(VisualEnhancer):
+    def __init__(self, model, module, config):
+        self.module = module
+        super().__init__(model, config)
+
+    def _hook(self, module, args, out):
+        if not self.active:
+            return None
+        x = out[0] if isinstance(out, (tuple, list)) else out
+        if not torch.is_tensor(x):
+            raise RuntimeError(f'Unexpected vision output type: {type(x).__name__}')
+        t, h, w = (int(v) for v in self.grid)
+        p = (h // self.merge) * (w // self.merge)
+        if x.shape[0] != t * p or tuple(self.fg.shape) != (t, p):
+            raise RuntimeError('FoRSE visual tokens do not match foreground grid')
+        enhanced, self.stats = self.module.enhance_visual_embeddings(
+            x.reshape(t, p, -1).float(), self.fg.to(device=x.device, dtype=torch.float32),
+            self.config, torch)
+        self.stats['hook_applied'] = 1
+        y = enhanced.to(x.dtype).view_as(x)
+        if isinstance(out, tuple):
+            return (y,) + out[1:]
+        if isinstance(out, list):
+            return [y] + out[1:]
+        return y
+
+
+class BenchmarkFoRSEForeground:
+    def __init__(self, module, model_id, config):
+        self.module, self.config = module, config
+        self.net, self.transform = module.ensure_birefnet_loaded({}, model_id, 'cuda', torch)
+
+    def __call__(self, video_path, frames, grid_thw, merge=2):
+        t, h, w = map(int, grid_thw)
+        if h % merge or w % merge:
+            raise ValueError('FoRSE grid incompatible with spatial merge')
+        return self.module.compute_birefnet_foreground(
+            frames, t, h // merge, w // merge, self.net, self.transform, torch, 'cuda',
+            thr=self.config.foreground_threshold, kernel=self.config.foreground_morph_kernel,
+            batch_size=self.config.birefnet_batch_size, temporal_stride=2)
