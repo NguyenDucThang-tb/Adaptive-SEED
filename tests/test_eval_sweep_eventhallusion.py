@@ -1,5 +1,7 @@
 import importlib.util
+import warnings
 from pathlib import Path
+import pytest
 
 
 path = Path(__file__).resolve().parents[1] / 'scripts/eval_sweep_eventhallusion.py'
@@ -17,3 +19,11 @@ def test_summary_reports_labels_and_counts_ties_incorrect():
     assert summary['base']['by_ground_truth']['no']['accuracy'] == 1
     assert summary['adapter']['by_ground_truth']['no']['accuracy'] == 0
     assert summary['adapter']['accuracy'] == 0.5
+
+
+def test_adapter_load_fails_on_missing_weights():
+    def loader(*args, **kwargs):
+        warnings.warn('Found missing adapter keys while loading the checkpoint')
+        return object()
+    with pytest.raises(RuntimeError, match='evaluation invalid'):
+        module.load_adapter_strict(loader, object(), 'adapter')

@@ -6,7 +6,7 @@
 #PBS -j oe
 set -euo pipefail
 : "${RUN:?}" "${VTDPO_ROOT:?}" "${EH_DATA:?}" "${QUESTIONS_DIR:?}" "${ADAPTER:?}" "${OUT:?}"
-ARCHIVE=${ARCHIVE:-/g/data/hn98/envs/${USER}_qwen25_vtdpo_v2.tar.gz}
+ARCHIVE=${ARCHIVE:-/g/data/hn98/$USER/envs/adaptive_seed_qwen25_videomme_20261114_v2.tar.gz}
 MODEL=${MODEL:-/g/data/hn98/$USER/models/hf_cache_qwen25/models--Qwen--Qwen2.5-VL-7B-Instruct/snapshots/cc594898137f460bfe9f0759e9844b3ce807cfb5}
 for file in "$ARCHIVE" "$ADAPTER/adapter_config.json" "$MODEL/config.json"; do
   if [[ ! -r "$file" ]]; then echo "Cannot read required file: $file" >&2; exit 1; fi

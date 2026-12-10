@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import sys
+import warnings
 from pathlib import Path
 
 
@@ -21,6 +22,19 @@ def summarize(rows):
                         'accuracy': correct / len(rows) if rows else None,
                         'by_ground_truth': by_label}
     return result
+
+
+def load_adapter_strict(loader, base, adapter):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        model = loader(base, adapter, is_trainable=False)
+    missing = [str(w.message) for w in caught if 'missing adapter keys' in str(w.message).lower()]
+    for warning in caught:
+        if 'missing adapter keys' not in str(warning.message).lower():
+            warnings.warn(str(warning.message), warning.category, stacklevel=2)
+    if missing:
+        raise RuntimeError('Adapter weights missing; evaluation invalid: ' + missing[0][:500])
+    return model
 
 
 def main():
@@ -47,7 +61,7 @@ def main():
     if not torch.cuda.is_available():
         raise RuntimeError('CUDA GPU required')
     processor, base, tokenizer = load(args.model, 'qwen25')
-    model = PeftModel.from_pretrained(base, args.adapter, is_trainable=False).eval()
+    model = load_adapter_strict(PeftModel.from_pretrained, base, args.adapter).eval()
     ids = answer_ids(tokenizer, 'qwen25')
     args.output.mkdir(parents=True, exist_ok=False)
     records = []
